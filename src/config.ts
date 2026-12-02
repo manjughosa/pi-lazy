@@ -38,14 +38,7 @@ export function defaultConfig(): LazyConfig {
 		defaults: { lazy: true },
 		auto: false,
 		autoLoadLimit: 1,
-		afterStartBatchSize: 1,
-		afterStartDelayMs: 0,
 		afterStartInitialDelayMs: DEFAULT_AFTER_START_INITIAL_DELAY_MS,
-		afterStartPauseDuringTurn: true,
-		afterStartAdaptiveYield: true,
-		afterStartPrefetch: true,
-		managerCompat: true,
-		footerCompat: true,
 		bootQuiet: true,
 		specs: [],
 	};
@@ -122,10 +115,20 @@ function normalizeSpec(value: unknown, index: number, defaultsLazy: LazyMode, is
 		issues.push(`${field}.description must be a string`);
 	}
 
+	let disabled: boolean | undefined;
+	if (value.disabled !== undefined) {
+		if (typeof value.disabled === "boolean") {
+			if (value.disabled) disabled = true;
+		} else {
+			issues.push(`${field}.disabled must be a boolean`);
+		}
+	}
+
 	return {
 		name,
 		source,
 		lazy,
+		...(disabled ? { disabled: true } : {}),
 		...(priority === undefined ? {} : { priority }),
 		...(description === undefined ? {} : { description }),
 		cmd: normalizeStringArray(value.cmd, `${field}.cmd`, issues),
@@ -239,20 +242,13 @@ export function loadConfig(agentDir = getAgentDir()): LazyConfig {
 		return {
 			version: 1,
 			defaults: { lazy: defaultsLazy },
-			auto: raw.auto !== false,
+			auto: normalizeBoolean(raw.auto, false),
 			autoLoadLimit: normalizePositiveInteger(raw.autoLoadLimit, 1),
-			afterStartBatchSize: normalizePositiveInteger(raw.afterStartBatchSize, 1),
-			afterStartDelayMs: normalizeNonNegativeInteger(raw.afterStartDelayMs, 0),
 			afterStartInitialDelayMs: normalizeNonNegativeInteger(
 				raw.afterStartInitialDelayMs,
 				DEFAULT_AFTER_START_INITIAL_DELAY_MS,
 			),
-			afterStartPauseDuringTurn: normalizeBoolean(raw.afterStartPauseDuringTurn, true),
-			afterStartAdaptiveYield: normalizeBoolean(raw.afterStartAdaptiveYield, true),
-			afterStartPrefetch: normalizeBoolean(raw.afterStartPrefetch, true),
-			managerCompat: raw.managerCompat === true,
-			footerCompat: raw.footerCompat === false ? false : true,
-			bootQuiet: raw.bootQuiet === false ? false : true,
+			bootQuiet: normalizeBoolean(raw.bootQuiet, true),
 			specs,
 		};
 	} catch (err) {
@@ -269,5 +265,5 @@ export function saveConfig(config: LazyConfig, agentDir = getAgentDir()): string
 }
 
 export function isManagedLazy(spec: LazySpec): boolean {
-	return spec.lazy !== false;
+	return !spec.disabled && spec.lazy !== false;
 }

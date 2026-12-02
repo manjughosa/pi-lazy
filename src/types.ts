@@ -2,13 +2,13 @@
  * LazyVim-style extension load specs for Pi.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type ExtensionFactory = (api: ExtensionAPI) => unknown;
 
 export type LazyMode = false | true | "after-start";
 
-export type SpecState = "eager" | "pending" | "loading" | "loaded" | "error" | "poisoned";
+export type SpecState = "eager" | "pending" | "loading" | "loaded" | "disabled" | "error" | "poisoned";
 
 export interface LazySpec {
 	/** Stable id used by /lazy load <name> */
@@ -33,6 +33,8 @@ export interface LazySpec {
 	event?: string[];
 	/** Case-insensitive prompt keywords that trigger load */
 	keywords?: string[];
+	/** When true, pi-lazy keeps the package out of loading and registers no stubs */
+	disabled?: boolean;
 	/** Other spec names that must load first */
 	dependencies?: string[];
 	/** Optional human description */
@@ -44,26 +46,12 @@ export interface LazyConfig {
 	defaults?: {
 		lazy?: LazyMode;
 	};
-	/** When true, keyword/event auto-load is enabled (default true) */
+	/** When true, keyword/event auto-load is enabled (default false) */
 	auto?: boolean;
 	/** Maximum packages auto-loaded before one agent turn (default 1). */
 	autoLoadLimit?: number;
-	/** Number of after-start packages loaded in one event-loop slice (default 1). */
-	afterStartBatchSize?: number;
-	/** Delay between after-start slices in milliseconds (default 0). */
-	afterStartDelayMs?: number;
 	/** Delay before the after-start queue starts, in milliseconds (default 750). */
 	afterStartInitialDelayMs?: number;
-	/** Hold the after-start queue while an agent turn is running (default true). */
-	afterStartPauseDuringTurn?: boolean;
-	/** Yield at least as long as the previous slice blocked the event loop (default true). */
-	afterStartAdaptiveYield?: boolean;
-	/** Import the next slice's modules while the current slice activates (default true). */
-	afterStartPrefetch?: boolean;
-	/** When true, pi-extmgr compat patch is auto-applied on session start (default true). */
-	managerCompat?: boolean;
-	/** When false, the pi-powerline-footer fast-welcome compat patch is skipped (default true). */
-	footerCompat?: boolean;
 	/** Routine notices only to log (true, default); false restores chat popups. Failures always surface. */
 	bootQuiet?: boolean;
 	specs: LazySpec[];
@@ -97,11 +85,6 @@ export interface ResolvedEntry {
 	loadPromise?: Promise<LoadResult>;
 	/** True once package resolution ran, so a miss is not rescanned every trigger. */
 	resolveAttempted?: boolean;
-	/** Factories imported ahead of activation by the after-start prefetcher. */
-	prefetchedFactories?: ExtensionFactory[];
-	/** In-flight prefetch import, awaited by a real load that overtakes it. */
-	prefetchPromise?: Promise<void>;
-	prefetchMs?: number;
 	/** Normalized once during catalog construction for prompt matching. */
 	normalizedKeywords?: string[];
 }
@@ -114,4 +97,21 @@ export interface LoadResult {
 	tools?: string[];
 	commands?: string[];
 	error?: string;
+}
+
+export interface Runtime {
+	config: LazyConfig;
+	entries: Map<string, ResolvedEntry>;
+	auto: boolean;
+	sessionCtx?: ExtensionContext;
+	afterStartQueued: boolean;
+	status: string;
+	profile: Array<{ label: string; ms: number }>;
+	queueCancelled: boolean;
+	sessionGeneration: number;
+	restartRequired: boolean;
+	/** True between before_agent_start and agent_end/agent_settled. */
+	turnActive: boolean;
+	/** Resolvers for after-start slices parked until the current turn finishes. */
+	resumeWaiters: Array<() => void>;
 }

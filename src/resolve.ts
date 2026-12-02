@@ -19,6 +19,27 @@ function safeIsDirectory(path: string): boolean {
 	}
 }
 
+function safeIsFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function isPathWithin(parent: string, child: string): boolean {
+	const check = (p: string, c: string) => {
+		const rel = relative(foldFilesystemCase(p), foldFilesystemCase(c));
+		return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+	};
+	if (check(parent, child)) return true;
+	try {
+		return check(realpathSync(parent), realpathSync(child));
+	} catch {
+		return false;
+	}
+}
+
 export function npmPackageName(source: string): string | null {
 	if (source.startsWith("npm:")) {
 		const rest = source.slice(4);
@@ -47,6 +68,20 @@ function npmPackageIdentity(source: string): { name: string; selector?: string }
 	return { name, ...(selector.startsWith("@") && selector.length > 1 ? { selector: selector.slice(1) } : {}) };
 }
 
+export function isLocalExtensionSource(source: string, agentDir = getAgentDir()): boolean {
+	const trimmed = source.trim();
+	if (!trimmed || npmPackageName(trimmed)) return false;
+	if (
+		trimmed.startsWith("git:") ||
+		trimmed.startsWith("https://") ||
+		trimmed.startsWith("http://") ||
+		trimmed.startsWith("ssh://")
+	) {
+		return false;
+	}
+	return isPathWithin(join(agentDir, "extensions"), resolve(agentDir, trimmed));
+}
+
 export function resolvePackageRoot(source: string, agentDir = getAgentDir(), cwd = process.cwd()): string | null {
 	const npmName = npmPackageName(source);
 	if (npmName) {
@@ -61,20 +96,16 @@ export function resolvePackageRoot(source: string, agentDir = getAgentDir(), cwd
 	}
 
 	if (source.startsWith("git:") || source.startsWith("https://") || source.startsWith("http://") || source.startsWith("ssh://")) {
-		// Best-effort: scan agent git dir for a package.json with matching name is hard; skip for v1 paths
-		const gitRoot = join(agentDir, "git");
-		if (existsSync(gitRoot)) {
-			// leave unresolved unless local path form used
-		}
 		return null;
 	}
 
 	// Global settings are agent-relative in Pi itself. Match that base first,
 	// retaining cwd fallback for legacy hand-written/project-local lazy specs.
-	const local = resolve(agentDir, source);
-	if (safeIsDirectory(local)) return local;
-	const legacy = resolve(cwd, source);
-	if (safeIsDirectory(legacy)) return legacy;
+	for (const candidate of [resolve(agentDir, source), resolve(cwd, source)]) {
+		if (safeIsDirectory(candidate) || (safeIsFile(candidate) && isExtensionFile(candidate))) {
+			return candidate;
+		}
+	}
 	return null;
 }
 
@@ -98,30 +129,12 @@ function isExtensionFile(name: string): boolean {
 }
 
 const PROBE_MAX_BYTES = 1_500_000;
-// Quote character class shared by the probe patterns (backtick, double, single).
 const QUOTE_CLASS = "[\\x60\"']";
 const REGISTER_CMD_LITERAL_RE = new RegExp(`(?<![\\w$])registerCommand\\s*\\(\\s*${QUOTE_CLASS}([\\w][\\w:.-]{0,79})${QUOTE_CLASS}`, "g");
-// registerCommand(<identifier>, …) — the name comes from a parameter/variable.
-const REGISTER_CMD_VAR_RE = /(?<![\w$])registerCommand\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]/g;
 
 /**
- * P16 static-probe: command names a package registers, read out of its entry
- * source text. Nothing is executed and no import is resolved.
- *
- * Two generic shapes are collected (no per-package special cases):
- *  1. direct literals — registerCommand("foo", …)
- *  2. wrapper indirection — a local function/arrow whose body passes its own
- *     first parameter straight into registerCommand, and call sites that pass
- *     a literal to that wrapper (registerUndo("undo", …) → foo(name) {
- *     pi.registerCommand(name, …) }). Any wrapper matches, by variable name.
- * Deep dataflow (renamed vars, computed names) stays invisible; P12 learn-cmd
- * remains the backstop after a real load.
- *
- * Why this exists: init could not know a package's commands before its first
- * load, P12 only writes cmd after a load, and the usual trigger for that load
- * is the command stub — so a freshly discovered lazy package had no stub,
- * typing its command did nothing, and it could never learn its own commands.
- * Probing at discovery time breaks that cycle for every future package.
+ * Static probe for literal `registerCommand("name", ...)` calls in entry source files.
+ * Computed/wrapped commands stay invisible here and are captured at runtime by learnCommandsToSpec.
  */
 export function probeStaticCommands(packageRoot: string): string[] {
 	const found = new Set<string>();
@@ -140,35 +153,23 @@ export function probeStaticCommands(packageRoot: string): string[] {
 
 export function collectStaticCommands(text: string, into: Set<string>): void {
 	for (const m of text.matchAll(REGISTER_CMD_LITERAL_RE)) into.add(m[1]);
+}
 
-	// Wrapper indirection: for each registerCommand(V, …) where V is a bare
-	// identifier, find declarations that take V as their first parameter, then
-	// harvest literal first-arguments from that wrapper's call sites.
-	const declared = new Set<string>();
-	for (const m of text.matchAll(REGISTER_CMD_VAR_RE)) {
-		const v = m[1];
-		if (/^(async|await|function|string|undefined|null|true|false)$/.test(v)) continue;
-		const esc = v.replace(/\$/g, "\\$");
-		const DECL_RES = [
-			new RegExp(`function\\s+([A-Za-z_$][\\w$]*)\\s*\\(\\s*${esc}\\s*[:,)]`, "g"),
-			new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:async\\s+)?\\(\\s*${esc}\\s*[:,)]`, "g"),
-			new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:async\\s+)?${esc}\\s*=>`, "g"),
-		];
-		for (const re of DECL_RES) {
-			for (const d of text.matchAll(re)) declared.add(d[1]);
-		}
+function findIndexEntry(dir: string): string | null {
+	for (const name of ["index.ts", "index.js", "index.mts", "index.mjs"]) {
+		const candidate = join(dir, name);
+		if (safeIsFile(candidate)) return candidate;
 	}
-	for (const fn of declared) {
-		const esc = fn.replace(/\$/g, "\\$");
-		const callRe = new RegExp(`(?<![\\w$])${esc}\\s*\\(\\s*${QUOTE_CLASS}([\\w][\\w:.-]{0,79})${QUOTE_CLASS}`, "g");
-		for (const c of text.matchAll(callRe)) into.add(c[1]);
-	}
+	return null;
 }
 
 /**
- * Resolve extension entry files for a package root (mirrors Pi loader rules).
+ * Resolve extension entry files for a package root or single-file extension.
  */
 export function resolveExtensionEntries(packageRoot: string): string[] {
+	if (safeIsFile(packageRoot) && isExtensionFile(packageRoot)) {
+		return [packageRoot];
+	}
 	const manifest = readPiManifest(packageRoot);
 	if (manifest?.extensions?.length) {
 		const entries: string[] = [];
@@ -188,10 +189,8 @@ export function resolveExtensionEntries(packageRoot: string): string[] {
 				continue;
 			}
 			if (st.isDirectory()) {
-				const indexTs = join(resolved, "index.ts");
-				const indexJs = join(resolved, "index.js");
-				if (existsSync(indexTs)) entries.push(indexTs);
-				else if (existsSync(indexJs)) entries.push(indexJs);
+				const idx = findIndexEntry(resolved);
+				if (idx) entries.push(idx);
 				else {
 					// directory of extension files (e.g. extensions/*.ts)
 					try {
@@ -209,11 +208,8 @@ export function resolveExtensionEntries(packageRoot: string): string[] {
 		if (entries.length > 0) return entries;
 	}
 
-	const indexTs = join(packageRoot, "index.ts");
-	const indexJs = join(packageRoot, "index.js");
-	if (existsSync(indexTs)) return [indexTs];
-	if (existsSync(indexJs)) return [indexJs];
-	return [];
+	const rootIdx = findIndexEntry(packageRoot);
+	return rootIdx ? [rootIdx] : [];
 }
 
 export function resolveSpecPaths(spec: LazySpec, agentDir = getAgentDir(), cwd = process.cwd()) {
@@ -227,26 +223,87 @@ export function resolveSpecPaths(spec: LazySpec, agentDir = getAgentDir(), cwd =
 	};
 }
 
-/** Detect whether settings has this package with extensions filtered to none. */
-export function isModuleLazyInSettings(source: string, settingsPackages: unknown[]): boolean {
+export function toAgentRelativePosix(filePath: string, agentDir = getAgentDir()): string | null {
+	const normalizeRel = (base: string, target: string) => {
+		const rel = relative(base, target);
+		if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+		return rel.split(sep).join("/").replace(/^\.\//, "");
+	};
+	const direct = normalizeRel(agentDir, filePath);
+	if (direct) return direct;
+	try {
+		return normalizeRel(realpathSync(agentDir), realpathSync(filePath));
+	} catch {
+		return null;
+	}
+}
+
+export function localExtensionExcludeRule(entryFilePath: string, agentDir = getAgentDir()): string | null {
+	const rel = toAgentRelativePosix(entryFilePath, agentDir);
+	return rel ? `-${rel}` : null;
+}
+
+export function matchesExcludeRule(entry: unknown, relPosix: string): boolean {
+	if (typeof entry !== "string" || !entry.startsWith("-")) return false;
+	const normalizedPattern = entry
+		.slice(1)
+		.replace(/^(?:\.\/|\.\\)+/, "")
+		.replace(/\\/g, "/");
+	return foldFilesystemCase(normalizedPattern) === foldFilesystemCase(relPosix);
+}
+
+/** Detect whether settings keeps this spec deferred (packages[].extensions=[] or settings.extensions exclude). */
+export function isModuleLazyInSettings(
+	source: string,
+	settingsPackages: unknown[],
+	agentDir = getAgentDir(),
+	settingsExtensions?: unknown[],
+): boolean {
+	if (isLocalExtensionSource(source, agentDir)) {
+		if (!Array.isArray(settingsExtensions)) return false;
+		const entryPaths = resolveSpecPaths({ name: "", source }, agentDir).extensionPaths;
+		if (entryPaths.length === 0) return false;
+		for (const entryFile of entryPaths) {
+			const rel = toAgentRelativePosix(entryFile, agentDir);
+			if (!rel || !settingsExtensions.some((item) => matchesExcludeRule(item, rel))) {
+				return false;
+			}
+		}
+		// If a legacy entry for this local extension still sits in settings.packages,
+		// Pi's package loader runs before auto-discovered extensions/ overrides — so it
+		// must also be deferred (extensions: []) and unambiguous.
+		const legacyIndices = findSettingsPackageIndices(settingsPackages, source, agentDir);
+		if (legacyIndices.length > 1) return false;
+		if (legacyIndices.length === 1) {
+			const match = settingsPackages[legacyIndices[0]];
+			const ok =
+				!!match &&
+				typeof match === "object" &&
+				Array.isArray((match as { extensions?: unknown }).extensions) &&
+				(match as { extensions: unknown[] }).extensions.length === 0;
+			if (!ok) return false;
+		}
+		return true;
+	}
+
 	const matches: unknown[] = [];
 	for (const entry of settingsPackages) {
 		if (typeof entry === "string") {
-			if (sourcesMatch(entry, source)) matches.push(entry);
+			if (sourcesMatch(entry, source, agentDir)) matches.push(entry);
 			continue;
 		}
 		if (entry && typeof entry === "object") {
 			const obj = entry as { source?: string; extensions?: unknown };
-			if (typeof obj.source === "string" && sourcesMatch(obj.source, source)) matches.push(entry);
+			if (typeof obj.source === "string" && sourcesMatch(obj.source, source, agentDir)) matches.push(entry);
 		}
 	}
 	if (matches.length !== 1) return false;
 	const match = matches[0];
 	return (
-		!!match
-		&& typeof match === "object"
-		&& Array.isArray((match as { extensions?: unknown }).extensions)
-		&& (match as { extensions: unknown[] }).extensions.length === 0
+		!!match &&
+		typeof match === "object" &&
+		Array.isArray((match as { extensions?: unknown }).extensions) &&
+		(match as { extensions: unknown[] }).extensions.length === 0
 	);
 }
 
@@ -282,8 +339,8 @@ export function sourcesMatch(left: string, right: string, agentDir = getAgentDir
 	return normalizeSourceKey(left, agentDir, cwd) === normalizeSourceKey(right, agentDir, cwd);
 }
 
-export function findSettingsPackageIndex(settingsPackages: unknown[], source: string): number {
-	return findSettingsPackageIndices(settingsPackages, source)[0] ?? -1;
+export function findSettingsPackageIndex(settingsPackages: unknown[], source: string, agentDir = getAgentDir()): number {
+	return findSettingsPackageIndices(settingsPackages, source, agentDir)[0] ?? -1;
 }
 
 /**
@@ -300,18 +357,22 @@ export function findSettingsPackageIndex(settingsPackages: unknown[], source: st
  * inferring lazy's own `cmd`/`keywords` for an unknown extension would be guesswork.
  * Those keep their current behaviour until the operator writes a spec by hand.
  */
-/** P16 helper: resolve a spec source to its package root, probe, never throw. */
-function probeStaticCommandsForSource(source: string): string[] {
+/** Probe static commands from a spec source without throwing. */
+function probeStaticCommandsForSource(source: string, agentDir = getAgentDir()): string[] {
 	try {
-		const root = resolvePackageRoot(source);
+		const root = resolvePackageRoot(source, agentDir);
 		return root ? probeStaticCommands(root) : [];
 	} catch {
 		return [];
 	}
 }
 
-export function discoverSpecsFromSettings(settingsPackages: unknown[], existing: LazySpec[]): LazySpec[] {
-	const covered = new Set(existing.map((spec) => normalizeSourceKey(spec.source)));
+export function discoverSpecsFromSettings(
+	settingsPackages: unknown[],
+	existing: LazySpec[],
+	agentDir = getAgentDir(),
+): LazySpec[] {
+	const covered = new Set(existing.map((spec) => normalizeSourceKey(spec.source, agentDir)));
 	const discovered: LazySpec[] = [];
 	const seen = new Set<string>();
 
@@ -328,7 +389,7 @@ export function discoverSpecsFromSettings(settingsPackages: unknown[], existing:
 			return;
 		}
 
-		const key = normalizeSourceKey(source);
+		const key = normalizeSourceKey(source, agentDir);
 		if (covered.has(key) || seen.has(key)) return;
 		seen.add(key);
 
@@ -340,11 +401,8 @@ export function discoverSpecsFromSettings(settingsPackages: unknown[], existing:
 			source,
 			lazy: false,
 			keywords: [specNameFromSource(source)],
-			// P16: seed stubs from a static read of the package source, so a
-			// package flipped to lazy/after-start has command stubs from its
-			// very first session (closes the init↔learn-cmd deadlock).
-			cmd: probeStaticCommandsForSource(source),
-			description: "auto-discovered from settings.json — stays eager; set lazy/after-start by hand to defer it",
+			cmd: probeStaticCommandsForSource(source, agentDir),
+			description: "auto-discovered from settings.json — stays eager; set lazy/after-start to defer it",
 		});
 	});
 
@@ -352,89 +410,74 @@ export function discoverSpecsFromSettings(settingsPackages: unknown[], existing:
 }
 
 /**
- * Local extensions living in `<agent-dir>/extensions/<name>/`.
+ * Local extensions living directly under `<agent-dir>/extensions/`:
+ * both single files (`*.ts`/`*.js`/`*.mts`/`*.mjs`) and subdirectories with
+ * either `package.json` `pi.extensions` or `index.ts`/`index.js`.
  *
- * These are not packages: Pi discovers them by walking that directory and loads
- * whatever each folder's manifest declares, so no `settings.packages` entry
- * exists and none of the `packages[].extensions` filters apply to them. That makes
- * them permanently eager as far as this extension is concerned — a spec for one
- * would be inert.
- *
- * Registering one as a package is the only way to bring it under lazy control:
- * a package entry carries its own `extensions` filter, which is what actually
- * defers the factory. So each discovered directory is returned as a spec *and* as
- * the settings entry that gives it a filter, and the caller adds both.
- *
- * Folders without a usable manifest are skipped rather than guessed at: a bare
- * directory with no `pi.extensions` and no index file contributes nothing, and
- * adding a spec for it would produce an entry that fails to load forever.
+ * Pi auto-discovers these directly, so deferral uses top-level
+ * `settings.extensions` exclusions (`-extensions/...`) rather than duplicating
+ * them into `settings.packages`.
  */
-export function discoverLocalExtensions(agentDir: string, existing: LazySpec[]): Array<{ spec: LazySpec; settingsEntry: { source: string; extensions: string[] } }> {
+export function discoverLocalExtensions(agentDir: string, existing: LazySpec[]): LazySpec[] {
 	const extensionsDir = join(agentDir, "extensions");
 	if (!existsSync(extensionsDir)) return [];
 
-	const covered = new Set(existing.map((spec) => normalizeSourceKey(spec.source)));
-	const found: Array<{ spec: LazySpec; settingsEntry: { source: string; extensions: string[] } }> = [];
+	const covered = new Set(existing.map((spec) => normalizeSourceKey(spec.source, agentDir)));
+	const found: LazySpec[] = [];
 
-	let entries: Array<{ name: string; isDirectory: boolean }>;
+	let entries;
 	try {
-		entries = readdirSync(extensionsDir, { withFileTypes: true })
-			.filter((e) => e.isDirectory())
-			.map((e) => ({ name: e.name, isDirectory: true }));
+		entries = readdirSync(extensionsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
 	} catch {
 		return [];
 	}
 
 	for (const entry of entries) {
-		const dir = join(extensionsDir, entry.name);
-		const manifestPath = join(dir, "package.json");
-		if (!existsSync(manifestPath)) continue;
-
-		let declared: string[] = [];
-		try {
-			const manifest = JSON.parse(readFileSync(manifestPath, "utf-8")) as { name?: string; pi?: { extensions?: unknown } };
-			const list = manifest.pi?.extensions;
-			if (!Array.isArray(list)) continue;
-			declared = list.filter((v): v is string => typeof v === "string");
-		} catch {
-			continue;
-		}
-		if (declared.length === 0) continue;
-
-		// Keep only declarations that resolve to real files inside the package.
-		const usable = declared.filter((rel) => {
-			const resolved = resolve(dir, rel);
-			if (!existsSync(resolved)) return false;
+		if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+		const fullPath = join(extensionsDir, entry.name);
+		let isDir = entry.isDirectory();
+		let isFile = entry.isFile();
+		if (entry.isSymbolicLink()) {
 			try {
-				return statSync(resolved).isFile();
+				const st = statSync(fullPath);
+				isDir = st.isDirectory();
+				isFile = st.isFile();
 			} catch {
-				return false;
+				continue;
 			}
-		});
-		if (usable.length === 0) continue;
+		}
 
-		// Emit an agent-relative, forward-slash source: an absolute one written on one
-		// OS cannot resolve on the other, even for the same shared agent directory.
-		const source = "./" + relative(agentDir, dir).split(sep).join("/");
-		if (covered.has(normalizeSourceKey(source))) continue;
-
-		const name = specNameFromSource(source);
-		found.push({
-			spec: {
+		if (isFile) {
+			if (!isExtensionFile(entry.name)) continue;
+			const source = `./extensions/${entry.name}`;
+			if (covered.has(normalizeSourceKey(source, agentDir))) continue;
+			const name = entry.name.replace(/\.(?:ts|js|mts|mjs)$/, "");
+			found.push({
 				name,
 				source,
 				lazy: false,
 				keywords: [name],
-				// P16: same static seeding as settings-discovered specs.
-				cmd: probeStaticCommands(dir),
-				description: "local extension under extensions/ — stays eager; set lazy/after-start by hand to defer it",
-			},
-			// Register it as a package so the entrypoint is pinned explicitly, but keep the
-			// package eager. The extension was already being loaded by the extensions/
-			// walk before this entry existed; registering it must not silently change when
-			// that happens, so the default is the status quo and deferral is opt-in.
-			settingsEntry: { source, extensions: usable.map((rel) => `+${rel.replace(/\\/g, "/")}`) },
-		});
+				cmd: probeStaticCommands(fullPath),
+				description: "local extension file under extensions/ — stays eager; set lazy/after-start to defer it",
+			});
+			continue;
+		}
+
+		if (isDir) {
+			const entryFiles = resolveExtensionEntries(fullPath);
+			if (entryFiles.length === 0) continue;
+			const source = `./extensions/${entry.name}`;
+			if (covered.has(normalizeSourceKey(source, agentDir))) continue;
+			const name = specNameFromSource(source);
+			found.push({
+				name,
+				source,
+				lazy: false,
+				keywords: [name],
+				cmd: probeStaticCommands(fullPath),
+				description: "local extension under extensions/ — stays eager; set lazy/after-start to defer it",
+			});
+		}
 	}
 
 	return found;
@@ -450,15 +493,19 @@ function specNameFromSource(source: string): string {
 	return segments[segments.length - 1] ?? bare;
 }
 
-export function findSettingsPackageIndices(settingsPackages: unknown[], source: string): number[] {
+export function findSettingsPackageIndices(
+	settingsPackages: unknown[],
+	source: string,
+	agentDir = getAgentDir(),
+): number[] {
 	const indices: number[] = [];
 	settingsPackages.forEach((entry, index) => {
 		if (typeof entry === "string") {
-			if (sourcesMatch(entry, source)) indices.push(index);
+			if (sourcesMatch(entry, source, agentDir)) indices.push(index);
 			return;
 		}
 		if (entry && typeof entry === "object" && typeof (entry as { source?: string }).source === "string") {
-			if (sourcesMatch((entry as { source: string }).source, source)) indices.push(index);
+			if (sourcesMatch((entry as { source: string }).source, source, agentDir)) indices.push(index);
 			return;
 		}
 	});

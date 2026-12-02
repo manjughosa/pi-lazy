@@ -29,11 +29,10 @@ package still just one command or keyword away.
 | | Upstream | This fork (`manjughosa/pi-lazy`) |
 |---|---|---|
 | Last commit | 2026-08-27 (over 2 months stale) | tracked, every release gets a CHANGELOG entry |
-| Open issues answered | unmaintained | 11 patches, 2 issues filed, all addressed |
-| Compatibility with `pi-extmgr` | breaks lazy semantics | `ensureManagerCompat` auto-patches on session_start |
-| Compatibility with `pi-powerline-footer` | clobbers the status line twice | `ensureFooterCompat` auto-patches the fast-welcome path |
-| Doctor / diagnostic | absent | `/lazy doctor` checks settings, lazy state, extmgr conflicts |
-| Keyword/event auto-load default | on | off in new configs (`auto: false`; enable with `/lazy auto on`) |
+| Local extensions (`extensions/`) | ignored unless manually wrapped | auto-discovered (single files + dirs) and deferred via `settings.extensions` |
+| Rolling backups | unbounded `.bak` growth | keeps at most 3 backups per config file |
+| Doctor / diagnostic | absent | `/lazy doctor` checks settings, lazy state, and initialization warnings |
+| Keyword/event auto-load default | on | consistently `false` (`enable` with `/lazy auto on`) |
 | Typebox collision warning | yes (duplicate Host-provided instance) | peer-dependency only, no collision |
 | Built-in default config | pre-populated package catalog | empty catalog; `/lazy init` discovers your installed packages |
 
@@ -379,14 +378,9 @@ This example explicitly enables keyword/event auto-load; new configs leave it of
 | ----- | ---- | ------- |
 | `version` | `1` | Config schema version |
 | `defaults.lazy` | `false` \| `true` \| `"after-start"` | Default when a spec omits `lazy` (default: `true`) |
-| `auto` | boolean | Enable keyword/event auto-load (new config: `false`; omitted in an existing config: `true`) |
+| `auto` | boolean | Enable keyword/event auto-load (default: `false`) |
 | `autoLoadLimit` | integer | Maximum packages loaded before one agent turn (default: `1`) |
-| `afterStartBatchSize` | integer | Packages loaded in one after-start event-loop slice (default: `1`) |
-| `afterStartDelayMs` | integer | Minimum delay between after-start slices in milliseconds (default: `0`) |
 | `afterStartInitialDelayMs` | integer | Delay before the after-start queue starts, in milliseconds (default: `750`) |
-| `afterStartPauseDuringTurn` | boolean | Hold the after-start queue while the agent is working (default: `true`) |
-| `afterStartAdaptiveYield` | boolean | Yield at least as long as the previous slice blocked the event loop, capped at 250 ms (default: `true`) |
-| `afterStartPrefetch` | boolean | Import the next slice's modules while the current one activates (default: `true`) |
 | `bootQuiet` | boolean | Send routine startup notices to `logs/pi-lazy.log` instead of chat (default: `true`) |
 | `specs` | array | Package load catalog (empty in a new config) |
 
@@ -395,21 +389,17 @@ This example explicitly enables keyword/event auto-load; new configs leave it of
 Loading an extension is mostly synchronous work — transforming TypeScript and
 evaluating a module graph — so it blocks the event loop for as long as it takes,
 no matter how the queue is sliced. pi-lazy therefore concentrates on *when* that
-work happens rather than trying to make it cheaper:
+work happens rather than exposing extra tuning knobs:
 
 - **It doesn't start immediately.** `afterStartInitialDelayMs` keeps the queue
   clear of Pi's first paint and of your first keystrokes.
-- **It stops while you're working.** With `afterStartPauseDuringTurn`, the queue
-  parks at `before_agent_start` and resumes at `agent_end` / `agent_settled`, so
-  it never competes with streaming output.
-- **It gives time back.** `afterStartAdaptiveYield` sleeps for as long as the
-  previous slice ran (up to 250 ms), so heavy packages yield more than light ones.
-- **It overlaps what it can.** `afterStartPrefetch` imports the next slice's
-  modules while the current one activates. Factory execution stays strictly
-  serial and in `priority` order.
+- **It stops while you're working.** The queue parks at `before_agent_start` and
+  resumes at `agent_end` / `agent_settled`, so it never competes with streaming output.
+- **It yields between packages.** Each after-start load yields back to the event
+  loop (capped at 250 ms) before starting the next package serially in `priority` order.
 
-If startup still feels slow, the fix is usually the catalog rather than these
-knobs: run `/lazy profile` to see per-package load times, then move the expensive
+If startup still feels slow, the fix is usually the catalog rather than knobs:
+run `/lazy profile` to see per-package load times, then move the expensive
 packages from `"after-start"` to `true` and give them `cmd` / `tools` / `keywords`
 triggers so they load on first real use instead.
 
@@ -431,17 +421,15 @@ triggers so they load on first real use instead.
 
 ### Local extensions under `extensions/`
 
-Extensions living in `<agent-dir>/extensions/<name>/` are not packages. Pi finds them by walking that
-directory and loads whatever each folder's manifest declares, so there is no `settings.packages`
-entry and no `extensions` filter — which means this extension cannot defer them at all. A spec alone
-would be inert.
+Extensions living under `<agent-dir>/extensions/` — both single files (`*.ts`/`*.js`)
+and subdirectories (with `package.json` or `index.ts`/`index.js`) — are auto-discovered
+directly by Pi.
 
-`/lazy init` and `/lazy scan` therefore register each discovered directory **as a package** (a spec
-plus a `settings.packages` entry), which is the only form that carries a filter and can be deferred.
-The package is added **eager**, matching how Pi was already loading it: discovery must not silently
-change load timing. Set `lazy: true` or `after-start` on the spec afterwards to actually defer it.
-
-Folders without a usable manifest are skipped rather than guessed at.
+`/lazy init` and `/lazy scan` discover these local extensions as `lazy: false` specs
+without adding duplicate entries to `settings.packages`. When you defer one (`/lazy set <name> true`
+or `after-start` followed by `/lazy migrate`), pi-lazy adds exact `-extensions/<entry>`
+exclusions to top-level `settings.extensions` so Pi skips them at startup and loads
+them on demand.
 
 > Keep pi-lazy itself eager (`lazy: false`). It is the thing that defers everything else, so
 deferring it makes it absent from the session, its filters never get applied, and every package it
@@ -738,19 +726,9 @@ a member at all.
 /lazy disable <name>     # alias: d
 ```
 
-Removes the spec from `lazy.json` and the entry from `settings.packages`, then runs `/lazy migrate`.
-Named `disable` rather than remove/uninstall because `extensions: []` does not uninstall anything:
-Pi's package manager defaults every entry to enabled and applies `+`/`-` overrides on top, so an
-empty filter list just yields no enabled files while the package stays in `node_modules`.
-
-This is not a fourth `lazy` mode. The three modes decide *when* a catalog member loads; disabling
-decides whether it is a member at all. Both halves must go — a spec whose source is no longer
-registered is inert, and deleting only the spec would leave it listed as a permanently failing
-entry.
-
-The trailing migrate reports `nothing to change` for the disabled package itself — it is out of
-both files, so there is nothing left to translate — and confirms the rest of the catalog did not
-drift.
+Marks the spec `disabled: true` in `lazy.json` (preserving its `lazy` mode and trigger
+metadata) and runs `/lazy migrate` so `settings.json` keeps it deferred without loading.
+`node_modules` and local extension files are untouched.
 
 Nothing is reloaded automatically. A loaded extension factory has no inverse operation (its tools,
 commands and handlers are already registered), so run Pi's own `/reload` when you want the change
@@ -762,24 +740,22 @@ to take effect.
 /lazy enable <name>      # alias: en
 ```
 
-The mirror image of `disable`: the spec and the settings entry are restored from the most recent
-`*.bak.disable-*` snapshot that still contains them, so the original `lazy` / `after-start` / `eager`
-mode comes back with it. A migrate runs afterwards to translate that mode back into `extensions: []`
-— without it the restored entry would be registered but eager, which is exactly the drift the
-two-file design invites.
+Clears `disabled: true` on the spec in `lazy.json` and runs `/lazy migrate` so its original
+`lazy` / `after-start` / `eager` mode takes effect again on next `/reload` or restart.
 
 `node_modules` is untouched in either direction: `pi install npm:<name>` remains the way to add or
 remove the package itself.
 
-Both verbs accept any package and report the state they find rather than failing:
+Both verbs accept any catalog entry and report the state they find rather than failing:
 
 | Request | Reply |
 |---|---|
-| `disable` on an already-disabled package | `already out of the loading scheme, nothing to do` |
-| `enable` on an already-enabled package | `already in the loading scheme [mode], nothing to do` |
+| `disable` on an already-disabled package | `already disabled, nothing to do` |
+| `enable` on an already-enabled package | `already enabled [mode], nothing to do` |
 
-Running either bare (`/lazy enable`, `/lazy disable`) lists the full roster recorded by the last
-`/lazy init`, so the packages offered while typing are the same set the commands accept.
+Running either bare (`/lazy enable`, `/lazy disable`) lists the specs in `lazy.json`. Backups
+created by mutating commands (`settings.json.bak.*` and `lazy.json.bak.*`) stay in `<agent-dir>`
+and are automatically capped to at most 3 files per config file.
 
 ### Undo migrate for one package
 

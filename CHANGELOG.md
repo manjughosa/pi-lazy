@@ -11,6 +11,33 @@ How to read this file:
 - **Patches (P1–P11)** — the canonical IDs we use across source, dist, and `LOCAL-PATCHES.md`
   for traceability. New patches get the next number; renumbering never happens.
 
+## 0.7.0 — 2026-12-02
+
+### Added
+
+- Full local extension support under `<agent-dir>/extensions/` (single `.ts`/`.js`/`.mts`/`.mjs` files
+  and subdirectories with or without `package.json`), deferred cleanly via top-level `settings.extensions`
+  exclusions (`-extensions/<entry>`) instead of duplicating entries into `settings.packages`.
+- Rolling backup cap keeping at most 3 `.bak.*` files per config file (`settings.json` and `lazy.json`).
+
+### Changed
+
+- `/lazy disable` and `/lazy enable` now toggle `spec.disabled` in `lazy.json` instead of deleting
+  specs and recovering them from `.bak.disable-*` backups.
+- Removed third-party `node_modules` hot-patching (`ensureManagerCompat`, `ensureFooterCompat`),
+  `lazy-roster.json`, single-thread `prefetchEntry`, and redundant `afterStart*` tuning knobs
+  (old fields remain silently ignored on load).
+- Split monolithic `src/index.ts` into `src/settings-store.ts`, `src/snapshot.ts`, `src/doctor.ts`,
+  `src/commands.ts`, and `src/index.ts`.
+
+### Fixed
+
+- Unified `defaultConfig()` and `loadConfig()` defaults (`auto` now consistently defaults to `false`).
+- `/lazy scan` now notifies the scan summary instead of running silently.
+- Propagated `agentDir` through `learnCommandsToSpec`, `ensureResolved`, and `discoverSpecsFromSettings`.
+- Simplified static command probing to literal `registerCommand("...")` matching to avoid false positives.
+- Fixed `scripts/smoke-pi.mjs` on Windows by converting `dist/index.js` path with `pathToFileURL`.
+
 ## 0.6.6 — 2026-11-26
 
 ### Fixed
